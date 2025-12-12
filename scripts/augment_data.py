@@ -52,34 +52,80 @@ def get_class_from_filename(filename: str) -> tuple[str, int]:
     raise ValueError(f"未知的棋子类型: {filename}")
 
 
-def find_piece_region(image: np.ndarray) -> tuple[int, int, int, int]:
+def find_piece_region(image: np.ndarray) -> tuple[int, int, int]:
     """
-    检测棋子区域（假设棋子是浅色圆形，背景是深色）
+    检测棋子区域（白色棋子在深色背景上）
     
     Returns:
-        (cx, cy, radius, margin) 棋子中心坐标、半径和边距
+        (cx, cy, radius) 棋子中心坐标和半径
     """
-    # 转灰度
+    h, w = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     
-    # 二值化找到棋子区域
-    _, binary = cv2.threshold(gray, 50, 255, cv2.THRESH_BINARY)
+    # 棋子是白色的，使用高阈值找到白色区域
+    # 尝试多个阈值，从高到低
+    for thresh in [150, 120, 100, 80]:
+        _, binary = cv2.threshold(gray, thresh, 255, cv2.THRESH_BINARY)
+        
+        # 形态学操作：去除噪点，填充孔洞
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+        
+        # 找轮廓
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        if not contours:
+            continue
+        
+        # 找最大的圆形轮廓
+        best_contour = None
+        best_circularity = 0
+        
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            perimeter = cv2.arcLength(contour, True)
+            
+            # 跳过太小的轮廓
+            if area < 100 or perimeter < 10:
+                continue
+            
+            # 计算圆形度 (4π * area / perimeter²)，完美圆=1
+            circularity = 4 * np.pi * area / (perimeter * perimeter)
+            
+            # 选择最圆的轮廓（circularity > 0.5 表示接近圆形）
+            if circularity > 0.5 and circularity > best_circularity:
+                best_circularity = circularity
+                best_contour = contour
+        
+        if best_contour is not None:
+            (cx, cy), radius = cv2.minEnclosingCircle(best_contour)
+            # 确保半径合理（棋子大小应该在图像尺寸的5%-30%之间）
+            min_r = min(h, w) * 0.05
+            max_r = min(h, w) * 0.30
+            if min_r < radius < max_r:
+                return int(cx), int(cy), int(radius)
     
-    # 找轮廓
-    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # 备选：使用霍夫圆检测
+    blurred = cv2.GaussianBlur(gray, (9, 9), 2)
+    circles = cv2.HoughCircles(
+        blurred,
+        cv2.HOUGH_GRADIENT,
+        dp=1.2,
+        minDist=min(h, w) // 2,
+        param1=100,
+        param2=30,
+        minRadius=int(min(h, w) * 0.05),
+        maxRadius=int(min(h, w) * 0.30)
+    )
     
-    if not contours:
-        # 如果找不到轮廓，返回图像中心
-        h, w = image.shape[:2]
-        return w // 2, h // 2, min(w, h) // 4, 10
+    if circles is not None:
+        circles = np.uint16(np.around(circles))
+        cx, cy, radius = circles[0][0]
+        return int(cx), int(cy), int(radius)
     
-    # 找最大轮廓（棋子）
-    largest = max(contours, key=cv2.contourArea)
-    
-    # 获取最小外接圆
-    (cx, cy), radius = cv2.minEnclosingCircle(largest)
-    
-    return int(cx), int(cy), int(radius), 10
+    # 默认：返回图像中心
+    return w // 2, h // 2, min(w, h) // 6
 
 
 def rotate_piece_only(image: np.ndarray, angle: float) -> np.ndarray:
@@ -99,53 +145,71 @@ def rotate_piece_only(image: np.ndarray, angle: float) -> np.ndarray:
     h, w = image.shape[:2]
     
     # 检测棋子区域
-    cx, cy, radius, margin = find_piece_region(image)
+    cx, cy, radius = find_piece_region(image)
     
-    # 扩大一点区域确保完整
-    roi_radius = radius + margin
+    # 扩展半径以确保完整覆盖棋子
+    extended_radius = int(radius * 1.2)
     
-    # 计算ROI边界（确保在图像范围内）
-    x1 = max(0, cx - roi_radius)
-    y1 = max(0, cy - roi_radius)
-    x2 = min(w, cx + roi_radius)
-    y2 = min(h, cy + roi_radius)
+    # 计算正方形ROI边界（确保在图像范围内）
+    x1 = max(0, cx - extended_radius)
+    y1 = max(0, cy - extended_radius)
+    x2 = min(w, cx + extended_radius)
+    y2 = min(h, cy + extended_radius)
     
-    # 提取ROI
+    # 提取ROI和对应的背景
     roi = image[y1:y2, x1:x2].copy()
     roi_h, roi_w = roi.shape[:2]
     
-    # ROI中心
+    if roi_h == 0 or roi_w == 0:
+        return image.copy()
+    
+    # ROI内的棋子中心
     roi_cx = cx - x1
     roi_cy = cy - y1
     
-    # 创建圆形mask
+    # 提取背景（ROI区域的原始背景色，使用边缘像素估计）
+    # 采样ROI边缘的像素作为背景色
+    edge_pixels = []
+    for i in range(roi_w):
+        edge_pixels.append(roi[0, i])  # 上边
+        edge_pixels.append(roi[roi_h-1, i])  # 下边
+    for i in range(roi_h):
+        edge_pixels.append(roi[i, 0])  # 左边
+        edge_pixels.append(roi[i, roi_w-1])  # 右边
+    bg_color = np.median(edge_pixels, axis=0).astype(np.uint8)
+    
+    # 创建圆形mask（棋子区域）
     mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
-    cv2.circle(mask, (roi_cx, roi_cy), radius + margin // 2, 255, -1)
+    cv2.circle(mask, (roi_cx, roi_cy), radius + 5, 255, -1)
     
-    # 旋转ROI
+    # 创建背景图像
+    background = np.full_like(roi, bg_color)
+    
+    # 旋转ROI（使用背景色填充边缘）
     rotation_matrix = cv2.getRotationMatrix2D((roi_cx, roi_cy), angle, 1.0)
-    
-    # 旋转图像和mask
     rotated_roi = cv2.warpAffine(
         roi, rotation_matrix, (roi_w, roi_h),
-        borderMode=cv2.BORDER_REPLICATE
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=bg_color.tolist()
     )
+    
+    # 旋转mask
     rotated_mask = cv2.warpAffine(
         mask, rotation_matrix, (roi_w, roi_h),
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0
     )
     
-    # 创建输出图像
-    result = image.copy()
-    
-    # 使用mask混合
-    mask_3ch = cv2.merge([rotated_mask, rotated_mask, rotated_mask])
+    # 创建平滑的mask边缘（抗锯齿）
+    rotated_mask_blur = cv2.GaussianBlur(rotated_mask, (5, 5), 0)
+    mask_3ch = cv2.merge([rotated_mask_blur, rotated_mask_blur, rotated_mask_blur])
     mask_norm = mask_3ch.astype(np.float32) / 255.0
     
-    # 混合旋转区域和原始背景
-    blended_roi = (rotated_roi * mask_norm + roi * (1 - mask_norm)).astype(np.uint8)
+    # 混合旋转后的棋子和背景
+    blended_roi = (rotated_roi * mask_norm + background * (1 - mask_norm)).astype(np.uint8)
     
+    # 创建输出图像
+    result = image.copy()
     result[y1:y2, x1:x2] = blended_roi
     
     return result

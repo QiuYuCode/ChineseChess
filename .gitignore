@@ -1,0 +1,17 @@
+.py[cod]
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.pdm-python
+.venv/
+
+# 增强后的数据集（体积较大，不提交到git）
+datasets/augmented/
+datasets/xiangqi_yolo/
+datasets/selected_samples/
+
+# IDE
+.idea/
+.vscode/
+*.swp
